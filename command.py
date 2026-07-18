@@ -1,46 +1,22 @@
 import os
-import sys
-import time
+import re
 import threading
+import time
 from contextlib import contextmanager
-import serial
-import serial.tools.list_ports
+
 import speech_recognition as sr
 
-# Initialize the speech recognizer
-recognizer = sr.Recognizer()
+from arduinoAPI import ArduinoAPI, ArduinoAPIError
 
-# Sensitivity Parameters
-recognizer.energy_threshold = 850  
+
+recognizer = sr.Recognizer()
+recognizer.energy_threshold = 850
 recognizer.dynamic_energy_threshold = True
 recognizer.dynamic_energy_adjustment_damping = 0.15
-recognizer.dynamic_energy_ratio = 1.5  
-recognizer.pause_threshold = 0.8  
+recognizer.dynamic_energy_ratio = 1.5
+recognizer.pause_threshold = 0.8
 
-# Shared Global Variables
-serial_lock = threading.Lock()
-arduino_serial = None
-arduino_connected = False
-current_move_cmd = "STOP"
-current_left_speed = 0
-current_right_speed = 0
-missed_heartbeats = 0
-
-# Serial Settings
-BAUDRATE = 115200
-POSSIBLE_PORTS = ['/dev/ttyACM0', '/dev/ttyUSB0']
-
-
-def read_ack_response(timeout_seconds=2.0, poll_interval=0.05):
-    """Read serial lines until an ACK arrives or the deadline expires."""
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
-        if arduino_serial.in_waiting:
-            response = arduino_serial.readline().decode('utf-8', errors='ignore').strip()
-            if response and "ACK" in response:
-                return response
-        time.sleep(poll_interval)
-    return ""
+arduino_api = ArduinoAPI()
 
 
 @contextmanager
@@ -57,155 +33,98 @@ def no_stderr():
         os.close(stderr_back)
 
 
-def try_serial_connect():
-    """
-    Establishes a connection to `/dev/ttyUSB0` or `/dev/ttyACM0` and safely
-    waits for the Arduino Uno bootloader to finish before validating the handshake.
-    """
-    global arduino_serial, arduino_connected
-    with serial_lock:
-        if arduino_serial and arduino_serial.is_open:
-            print("Reusing open serial port for handshake retry...")
-        else:
-            ports = [p.device for p in serial.tools.list_ports.comports()]
-            for port in POSSIBLE_PORTS:
-                if port in ports:
-                    try:
-                        print(f"Opening port {port}...")
-                        # Use a short timeout so ACK polling stays responsive.
-                        arduino_serial = serial.Serial(port, BAUDRATE, timeout=0.1)
-                        
-                        # 1. ALLOW ARDUINO UNO TO COMPLETE DTR RESET
-                        print("Waiting 2.5s for Arduino Uno to finish bootloader cycle...")
-                        time.sleep(2.5)
-                        
-                        # 2. CLEAR OUT PRE-BOOT AND BOOTLOADER SERIAL NOISE
-                        arduino_serial.reset_input_buffer()
-                        arduino_serial.reset_output_buffer()
-                        break
-                    except serial.SerialException as e:
-                        print(f"Failed to bind port: {e}")
-            else:
-                arduino_connected = False
-                return False
+def parse_voice_motion(text: str):
+    """Convert voice text into a command, optional duration, and optional speed."""
+    lowered = text.lower().replace("-", " ")
 
-        # 3. WAIT FOR THE ARDUINO TO ANNOUNCE IT IS READY
-        print("Waiting for Arduino READY banner...")
-        ready_seen = False
-        for _ in range(30):
-            banner = arduino_serial.readline().decode('utf-8', errors='ignore').strip()
-            if banner == "READY":
-                ready_seen = True
-                break
+    if "stop" in lowered:
+        return "stop", None, None
 
-        if not ready_seen:
-            print("READY banner not received; trying heartbeat handshake anyway.")
+    command = None
+    if "back" in lowered:
+        command = "backward"
+    elif "left" in lowered:
+        command = "left"
+    elif "right" in lowered:
+        command = "right"
+    elif "forward" in lowered or "move" in lowered:
+        command = "forward"
 
-        # 4. HANDSHAKE RETRY LOOP (Max 5 attempts to catch the Uno as it comes online)
-        print("Initiating verification handshake...")
-        for attempt in range(5):
-            print(f"  Handshake attempt {attempt + 1}/5...")
-            arduino_serial.write("HB,0,0,0\n".encode('utf-8'))
-            arduino_serial.flush()
+    if command is None:
+        return None
 
-            # Wait until the Uno replies or the short deadline expires.
-            response = read_ack_response(timeout_seconds=2.0)
-            if "ACK" in response:
-                arduino_connected = True
-                print(f"--> Handshake verified successfully! Received: '{response}'")
-                return True
+    speed = None
+    speed_match = re.search(r"\b(?:speed|at)\s+(\d+(?:\.\d+)?)\b", lowered)
+    if speed_match:
+        speed = int(float(speed_match.group(1)))
 
-            # Small delay between retries
-            time.sleep(0.2)
+    duration = None
+    duration_match = re.search(
+        r"\b(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b",
+        lowered,
+    )
+    if duration_match:
+        duration = float(duration_match.group(1))
+    else:
+        bare_numbers = re.findall(r"\b(\d+(?:\.\d+)?)\b", lowered)
+        if bare_numbers and speed is None:
+            duration = float(bare_numbers[0])
 
-        # If we reach here, handshake failed; keep the port open and retry later.
-        print("Handshake timed out. Keeping port open for the next retry cycle.")
-        return False
-
-def serial_monitoring_thread():
-    """Maintains link and streams heartbeats at a stable 100ms interval."""
-    global arduino_connected, arduino_serial, current_move_cmd, current_left_speed, current_right_speed, missed_heartbeats
-    
-    while True:
-        if not arduino_connected:
-            try_serial_connect()
-            time.sleep(1.0)  # Calm retry interval
-            continue
-
-        with serial_lock:
-            try:
-                # Format our packet based on active motion state
-                if current_move_cmd == "STOP":
-                    packet = "HB,0,0,0\n"
-                else:
-                    packet = f"{current_move_cmd},{current_left_speed},{current_right_speed},0\n"
-                
-                arduino_serial.write(packet.encode('utf-8'))
-                arduino_serial.flush()
-                
-                # Check for ACK response
-                response = read_ack_response(timeout_seconds=1.0)
-                if not response or "ACK" not in response:
-                    missed_heartbeats += 1
-                    print(f"[Warning] Missed heartbeat ACK ({missed_heartbeats}/3).")
-                    if missed_heartbeats < 3:
-                        continue
-                    raise serial.SerialException("Missed 3 consecutive heartbeat ACKs.")
-
-                missed_heartbeats = 0
-
-            except (serial.SerialException, AttributeError) as e:
-                print(f"\n[ALERT] Connection to Arduino lost: {e}")
-                arduino_connected = False
-                if arduino_serial:
-                    try:
-                        arduino_serial.close()
-                    except Exception:
-                        pass
-                    arduino_serial = None
-
-        time.sleep(0.1)  # Send heartbeat every 100ms
+    return command, duration, speed
 
 
-def queue_movement(cmd, left_speed, right_speed):
-    """Safely updates target motor commands for transmission."""
-    global current_move_cmd, current_left_speed, current_right_speed
-    current_move_cmd = cmd
-    current_left_speed = left_speed
-    current_right_speed = right_speed
+def apply_motion(command: str, duration: float | None, speed: int | None) -> None:
+    """Dispatch parsed voice commands to the shared Arduino API."""
+    if command == "stop":
+        arduino_api.set_motion("stop")
+        print("--> ACTION: Robot stopped!")
+        return
+
+    if duration is not None:
+        print(f"--> ACTION: {command} for {duration} seconds")
+        worker = threading.Thread(
+            target=arduino_api.move_for,
+            args=(command, duration, speed),
+            daemon=True,
+        )
+        worker.start()
+        return
+
+    print(f"--> ACTION: {command}")
+    arduino_api.set_motion(command, speed)
 
 
 def audio_callback(recognizer_instance, audio_data):
     """Callback triggered on speech isolation. Non-blocking."""
     try:
-        command = recognizer_instance.recognize_google(audio_data).lower()
-        print(f"\n[Thread Process] I heard: '{command}'")
-        
-        if not arduino_connected:
-            print("[Warning] Command received, but Arduino is offline.")
+        command_text = recognizer_instance.recognize_google(audio_data).lower()
+        print(f"\n[Thread Process] I heard: '{command_text}'")
+
+        parsed = parse_voice_motion(command_text)
+        if not parsed:
+            print("--> Command not recognized.")
             return
 
-        if "move" in command:
-            print("--> ACTION: Robot is moving forward!")
-            queue_movement("MOVE", 200, 200)
-        elif "stop" in command:
-            print("--> ACTION: Robot stopped!")
-            queue_movement("STOP", 0, 0)
-        else:
-            print("--> Command not recognized.")
+        command, duration, speed = parsed
+        apply_motion(command, duration, speed)
 
     except sr.UnknownValueError:
         pass
     except sr.RequestError as e:
         print(f"\n[Thread Error] Cloud service unreachable: {e}")
+    except ArduinoAPIError as e:
+        print(f"\n[Thread Error] Arduino control failed: {e}")
 
 
 def main():
-    # 1. Start background serial monitor
-    monitor = threading.Thread(target=serial_monitoring_thread, daemon=True)
-    monitor.start()
+    print("Starting Arduino API heartbeat...")
+    arduino_api.start_heartbeat()
+    try:
+        arduino_api.connect()
+    except ArduinoAPIError as exc:
+        print(f"[Warning] {exc}")
+        print("The API will keep retrying in the background.")
 
-    # 2. Setup audio hardware
     print("Initializing microphone hardware...")
     with no_stderr():
         mic = sr.Microphone()
@@ -213,26 +132,25 @@ def main():
     print("Calibrating ambient sound floor...")
     with mic as source:
         recognizer.adjust_for_ambient_noise(source, duration=2.0)
-    
+
     print(f"Starting background listener. Baseline energy: {int(recognizer.energy_threshold)}")
-    print("System operational. Say 'move' or 'stop' at any time.")
+    print("System operational. Say 'forward 3 seconds', 'left 2s', or 'stop'.")
     print("------------------------------------------------------------")
 
-    # 3. Spawn the listener background thread
     stop_listening = recognizer.listen_in_background(mic, audio_callback)
 
     try:
         while True:
             time.sleep(1.0)
-            status = "ONLINE" if arduino_connected else "OFFLINE"
+            status = "ONLINE" if arduino_api.connected else "OFFLINE"
             print(f" [Link Status: {status}]", end="\r", flush=True)
-            
+
     except KeyboardInterrupt:
         print("\nShutting down robot systems cleanly...")
         stop_listening(wait_for_stop=False)
+        arduino_api.close()
         print("Terminated.")
 
 
 if __name__ == "__main__":
     main()
-

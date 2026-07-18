@@ -8,8 +8,8 @@
 // PIN CONFIGURATION
 // ==========================================
 const int enA = 5;  // PWM speed control pin (Left)
-const int in1 = 6;  // Direction pin 1
-const int in2 = 7;  // Direction pin 2
+const int in1 = 7;  // Direction pin 1
+const int in2 = 6;  // Direction pin 2
 
 const int in3 = 8;  // Direction pin 3
 const int in4 = 9;  // Direction pin 4
@@ -93,8 +93,9 @@ void parseAndExecute() {
   // Token 1: Command Label
   strtokIndx = strtok(receivedChars, ",");
   if (strtokIndx == NULL) return;
-  char cmd[8];
-  strcpy(cmd, strtokIndx);
+  char cmd[12];
+  strncpy(cmd, strtokIndx, sizeof(cmd) - 1);
+  cmd[sizeof(cmd) - 1] = '\0';
 
   // Token 2: Left Motor Speed
   strtokIndx = strtok(NULL, ",");

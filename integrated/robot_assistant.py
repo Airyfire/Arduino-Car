@@ -1,426 +1,255 @@
 #!/usr/bin/env python3
-"""Unified voice, driving and vision assistant for a Raspberry Pi 5 robot.
+"""Fast YOLO preview with a grounded local-assistant "what do you see?" action.
 
-The fast path is deliberately separate from the slow path:
-  * camera capture always writes only the newest frame;
-  * YOLO reads a sampled newest frame (never a growing backlog);
-  * speech recognition and text-to-speech run on their own threads;
-  * Moondream is loaded once and used only after a detailed visual question;
-  * Llama is loaded once and asked only to route ambiguous/chat requests.
+Controls
+--------
+v  Print a spoken answer based on the objects currently detected by YOLO.
+d  Print the raw YOLO scene summary without asking Ollama.
+q  Quit.
 
-Run from this directory or the project root. By default it uses the local
-Ollama model `llama3.2:1b`.
+YOLO owns visual facts such as counts.  Llama 3.2 1B is text-only and may
+silently change a count when paraphrasing, so it is deliberately not allowed
+to generate the final vision answer.  It can still be used for later general
+conversation once the factual vision reply has been handled.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
-import os
-import queue
 import re
+import queue
+import os
 import shutil
 import subprocess
 import threading
 import time
 import tempfile
+import sys
 import urllib.error
 import urllib.request
 import wave
-from collections import deque
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from collections import Counter, deque
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
 
 import cv2
-import numpy as np
-import onnxruntime as ort
+import inflect
+from libcamera import controls
+from picamera2 import Picamera2
 import speech_recognition as sr
-from PIL import Image
-from picamera2 import Picamera2, Preview
+from ultralytics import YOLO
 
-# This keeps the proven serial/heartbeat implementation as the single owner of
-# Arduino communications.  The project root is added so this works when this
-# file is launched directly.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-import sys
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from arduinoAPI import ArduinoAPI, ArduinoAPIError  # noqa: E402
 
-
-COCO_CLASSES = (
-    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
-    "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog",
-    "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella",
-    "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
-    "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass",
-    "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli",
-    "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed",
-    "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone",
-    "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors",
-    "teddy bear", "hair drier", "toothbrush",
+ROBOT_IDENTITY = (
+    "You are an interactive robotic car running on a Raspberry Pi. "
+    "You were built by the team Rudra, Cormac, John, Oliver, and Akhil at the "
+    "UMass Amherst Summer Engineering Institute. "
 )
-MOTION_WORDS = ("forward", "backward", "left", "right", "stop")
 
 
-@dataclass
-class Settings:
-    yolo_model: Path = PROJECT_ROOT / "yolo11n.onnx"
-    moondream_model: Path = PROJECT_ROOT / "moondream-0_5b-int8.mf"
-    llama_model: Path | None = None
-    ollama_model: str | None = "llama3.2:1b"
-    camera_size: tuple[int, int] = (1280, 720)
-    yolo_size: int = 416
-    yolo_interval: float = 0.35
-    confidence: float = 0.45
-    headless: bool = False
-    no_audio: bool = False
-    audio_device: str | None = None
-    microphone_device: int | None = None
+@dataclass(frozen=True)
+class Scene:
+    """A compact, immutable snapshot of the latest YOLO result."""
 
+    counts: dict[str, int]
+    captured_at: float
+    _inflector = inflect.engine()
 
-class LatestValue:
-    """A thread-safe one-item mailbox. New data replaces stale data."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._value: Any = None
-
-    def put(self, value: Any) -> None:
-        with self._lock:
-            self._value = value
-
-    def get(self) -> Any:
-        with self._lock:
-            return self._value
-
-
-def put_latest(items: queue.Queue[Any], value: Any) -> None:
-    """Queue one current job, dropping obsolete work rather than adding latency."""
-    try:
-        items.put_nowait(value)
-    except queue.Full:
-        try:
-            items.get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            items.put_nowait(value)
-        except queue.Full:
-            pass
-
-
-@contextmanager
-def silence_native_stderr() -> Any:
-    """Hide ALSA/PyAudio device-probing noise, without hiding Python errors."""
-    devnull = os.open(os.devnull, os.O_WRONLY)
-    saved_stderr = os.dup(2)
-    try:
-        os.dup2(devnull, 2)
-        yield
-    finally:
-        os.dup2(saved_stderr, 2)
-        os.close(devnull)
-        os.close(saved_stderr)
-
-
-def voice_hat_microphone_index() -> int | None:
-    """Locate the Google Voice HAT rather than relying on ALSA's default card."""
-    with silence_native_stderr():
-        names = sr.Microphone.list_microphone_names()
-    for index, name in enumerate(names):
-        lowered = name.lower()
-        if "voicehat" in lowered or "googlevoice" in lowered or "snd_rpi_google" in lowered:
-            print(f"[speech] auto-selected Voice HAT microphone [{index}]: {name}")
-            return index
-    print("[speech] Google Voice HAT microphone was not found; using the system default")
-    return None
-
-
-class Camera:
-    def __init__(self, size: tuple[int, int], yolo_size: int, use_native_preview: bool) -> None:
-        self.latest = LatestValue()
-        self.latest_yolo = LatestValue()
-        self._running = threading.Event()
-        self.size = size
-        self.use_native_preview = use_native_preview
-        self.preview_started = False
-        self.picam = Picamera2()
-        # The full main stream goes directly to the preview. The separate lores
-        # stream is the only image YOLO touches, so inference cannot slow display.
-        lores_height = max(2, int(yolo_size * size[1] / size[0]) // 2 * 2)
-        config = self.picam.create_video_configuration(
-            main={"size": size, "format": "RGB888"},
-            lores={"size": (yolo_size, lores_height), "format": "YUV420"},
-            buffer_count=6,
-            controls={"FrameRate": 30,"NoiseReductionMode": 2,  # libcontrols.draft.NoiseReductionModeEnum.HighQuality
-    },
-        )
-        self.picam.configure(config)
-        self.thread = threading.Thread(target=self._capture_loop, name="camera", daemon=True)
-
-    def start(self) -> None:
-        # DRM renders on the Pi's physical console, not into an RDP/X11/Wayland
-        # desktop. Prefer the OpenCV/Qt window whenever a desktop display is
-        # present so a remote RDP user sees the camera feed.
-        desktop_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-        if self.use_native_preview and not desktop_display:
-            try:
-                # DRM is the non-Qt hardware path used by rpicam-hello. QTGL
-                # conflicts with OpenCV's bundled Qt plugin in this environment.
-                self.picam.start_preview(Preview.DRM)
-                self.preview_started = True
-            except Exception as exc:
-                print(f"[camera] native preview unavailable ({exc}); falling back to OpenCV")
-        elif self.use_native_preview:
-            print("[camera] desktop display detected; using OpenCV preview for this session")
-        self.picam.start()
-        self._running.set()
-        self.thread.start()
-
-    def _capture_loop(self) -> None:
-        while self._running.is_set():
-            try:
-                if self.preview_started:
-                    # Do not copy the high-resolution display stream while it is
-                    # being rendered by the GPU. Only pull the small YOLO stream.
-                    yuv = self.picam.capture_array("lores")
-                else:
-                    arrays, _ = self.picam.capture_arrays(["main", "lores"])
-                    bgr, yuv = arrays
-                    self.latest.put((time.monotonic(), bgr))
-                self.latest_yolo.put((time.monotonic(), yuv))
-            except Exception as exc:
-                print(f"[camera] {exc}")
-                time.sleep(0.2)
-
-    def frame_copy(self) -> np.ndarray | None:
-        if self.preview_started:
-            try:
-                return self.picam.capture_array("main").copy()
-            except Exception as exc:
-                print(f"[camera] detail capture failed: {exc}")
-                return None
-        item = self.latest.get()
-        return None if item is None else item[1].copy()
-
-    def yolo_frame_copy(self) -> np.ndarray | None:
-        item = self.latest_yolo.get()
-        if item is None:
-            return None
-        # I420 conversion happens only at the low YOLO cadence, never at 30 FPS.
-        return cv2.cvtColor(item[1], cv2.COLOR_YUV2BGR_I420)
-
-    def set_overlay(self, detections: list[Any], source_size: tuple[int, int]) -> None:
-        """Draw low-resolution YOLO results over the GPU-rendered main stream."""
-        if not self.preview_started:
-            return
-        overlay = np.zeros((self.size[1], self.size[0], 4), dtype=np.uint8)
-        source_width, source_height = source_size
-        for item in detections:
-            x, y, width, height = item.box
-            x = round(x * self.size[0] / source_width)
-            y = round(y * self.size[1] / source_height)
-            width = round(width * self.size[0] / source_width)
-            height = round(height * self.size[1] / source_height)
-            cv2.rectangle(overlay, (x, y), (x + width, y + height), (40, 220, 40, 255), 2)
-            cv2.putText(overlay, f"{item.name} {item.confidence:.0%}", (x, max(18, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, .5, (40, 220, 40, 255), 2)
-        self.picam.set_overlay(overlay)
-
-    def close(self) -> None:
-        self._running.clear()
-        self.thread.join(timeout=1)
-        try:
-            self.picam.stop()
-        finally:
-            if self.preview_started:
-                self.picam.stop_preview()
-
-
-@dataclass
-class Detection:
-    name: str
-    confidence: float
-    box: tuple[int, int, int, int]
-
-
-class YoloDetector:
-    def __init__(self, model_path: Path, input_size: int, confidence: float, interval: float) -> None:
-        if not model_path.exists():
-            raise FileNotFoundError(f"YOLO model not found: {model_path}")
-        options = ort.SessionOptions()
-        # Pi 5 has four cores; leaving cores available keeps audio/camera responsive.
-        options.intra_op_num_threads = 2
-        options.inter_op_num_threads = 1
-        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        self.session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
-        self.input_name = self.session.get_inputs()[0].name
-        self.input_size = input_size
-        self.confidence = confidence
-        self.interval = interval
-        self.source_size = (input_size, input_size)
-        self.latest = LatestValue()
-        self._running = threading.Event()
-        self.thread: threading.Thread | None = None
-
-    def start(self, camera: Camera) -> None:
-        self._running.set()
-        self.thread = threading.Thread(target=self._loop, args=(camera,), name="yolo", daemon=True)
-        self.thread.start()
-
-    def _loop(self, camera: Camera) -> None:
-        while self._running.is_set():
-            started = time.monotonic()
-            frame = camera.yolo_frame_copy()
-            if frame is not None:
-                try:
-                    detections = self.detect(frame)
-                    self.latest.put(detections)
-                    camera.set_overlay(detections, self.source_size)
-                except Exception as exc:
-                    print(f"[yolo] {exc}")
-            remaining = self.interval - (time.monotonic() - started)
-            if remaining > 0:
-                time.sleep(remaining)
-
-    def detect(self, frame: np.ndarray) -> list[Detection]:
-        height, width = frame.shape[:2]
-        self.source_size = (width, height)
-        scale = min(self.input_size / width, self.input_size / height)
-        resized = cv2.resize(frame, (round(width * scale), round(height * scale)))
-        canvas = np.full((self.input_size, self.input_size, 3), 114, dtype=np.uint8)
-        pad_x, pad_y = (self.input_size - resized.shape[1]) // 2, (self.input_size - resized.shape[0]) // 2
-        canvas[pad_y:pad_y + resized.shape[0], pad_x:pad_x + resized.shape[1]] = resized
-        blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, (self.input_size, self.input_size), swapRB=True)
-        output = self.session.run(None, {self.input_name: blob})[0]
-        rows = output[0].T if output.ndim == 3 and output.shape[1] < output.shape[2] else output[0]
-        boxes: list[list[int]] = []
-        scores: list[float] = []
-        class_ids: list[int] = []
-        for row in rows:
-            class_id = int(np.argmax(row[4:]))
-            score = float(row[4 + class_id])
-            if score < self.confidence:
-                continue
-            cx, cy, box_w, box_h = row[:4]
-            x = int((cx - box_w / 2 - pad_x) / scale)
-            y = int((cy - box_h / 2 - pad_y) / scale)
-            bw, bh = int(box_w / scale), int(box_h / scale)
-            boxes.append([max(0, x), max(0, y), min(bw, width), min(bh, height)])
-            scores.append(score)
-            class_ids.append(class_id)
-        indices = cv2.dnn.NMSBoxes(boxes, scores, self.confidence, 0.45)
-        return [Detection(COCO_CLASSES[class_ids[int(i)]], scores[int(i)], tuple(boxes[int(i)])) for i in indices]
+    @staticmethod
+    def _object_phrase(name: str, count: int) -> str:
+        """Format a YOLO class name for speech; counts always come from YOLO."""
+        if count == 1:
+            return f"1 {name}"
+        # inflect handles English singular/plural grammar (person -> people,
+        # mouse -> mice, etc.). It does not decide or alter the YOLO count.
+        plural = Scene._inflector.plural_noun(name, count) or name
+        return f"{count} {plural}"
 
     def summary(self) -> str:
-        detections = self.latest.get() or []
-        if not detections:
-            return "I do not detect a known object right now."
-        counts: dict[str, int] = {}
-        for item in detections:
-            counts[item.name] = counts.get(item.name, 0) + 1
-        return "I can see " + ", ".join(f"{count} {name}{'' if count == 1 else 's'}" for name, count in counts.items()) + "."
+        if not self.counts:
+            return "YOLO currently detects no known objects."
+        objects = ", ".join(
+            self._object_phrase(name, count)
+            for name, count in sorted(self.counts.items())
+        )
+        return f"YOLO currently detects: {objects}."
 
-    def annotate(self, frame: np.ndarray) -> np.ndarray:
-        display_height, display_width = frame.shape[:2]
-        source_width, source_height = self.source_size
-        for item in self.latest.get() or []:
-            x, y, w, h = item.box
-            # Detection coordinates belong to the lores camera stream. Scale
-            # them to the live high-resolution stream before drawing.
-            x = round(x * display_width / source_width)
-            y = round(y * display_height / source_height)
-            w = round(w * display_width / source_width)
-            h = round(h * display_height / source_height)
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (40, 220, 40), 2)
-            cv2.putText(frame, f"{item.name} {item.confidence:.0%}", (x, max(18, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, .5, (40, 220, 40), 2)
-        return frame
-
-    def close(self) -> None:
-        self._running.clear()
-        if self.thread:
-            self.thread.join(timeout=1)
+    def spoken_summary(self) -> str:
+        """A dependable answer when the text model is unavailable or unhelpful."""
+        if not self.counts:
+            return "I cannot identify a known object right now."
+        objects = [
+            self._object_phrase(name, count)
+            for name, count in sorted(self.counts.items())
+        ]
+        if len(objects) == 1:
+            object_text = objects[0]
+        elif len(objects) == 2:
+            object_text = " and ".join(objects)
+        else:
+            object_text = ", ".join(objects[:-1]) + ", and " + objects[-1]
+        return f"I think I can see {object_text}."
 
 
-class Speaker:
-    def __init__(self, enabled: bool, audio_device: str | None, speaking: threading.Event) -> None:
-        self.enabled = enabled
-        self.speaking = speaking
-        self.audio_device = audio_device or os.environ.get("ROBOT_AUDIO_DEVICE") or self._detect_usb_audio_device()
+def scene_from_result(result) -> Scene:
+    """Convert Ultralytics boxes into counts; this is the factual vision data."""
+    labels = (result.names[int(class_id)] for class_id in result.boxes.cls.tolist())
+    return Scene(dict(Counter(labels)), time.monotonic())
+
+
+class SceneMemory:
+    """Keep a few recent detections and use their median count to reduce flicker."""
+
+    def __init__(self, max_age_seconds: float = 1.0) -> None:
+        self.max_age_seconds = max_age_seconds
+        self._scenes: deque[Scene] = deque()
+        self._lock = threading.Lock()
+
+    def update(self, scene: Scene) -> None:
+        with self._lock:
+            self._scenes.append(scene)
+            self._remove_old(scene.captured_at)
+
+    def current(self) -> Scene:
+        with self._lock:
+            now = time.monotonic()
+            self._remove_old(now)
+            if not self._scenes:
+                return Scene({}, now)
+            labels = set().union(*(scene.counts for scene in self._scenes))
+            # Median is robust if a box briefly appears or disappears on one frame.
+            counts = {
+                label: sorted(scene.counts.get(label, 0) for scene in self._scenes)[len(self._scenes) // 2]
+                for label in labels
+            }
+            return Scene({label: count for label, count in counts.items() if count}, now)
+
+    def _remove_old(self, now: float) -> None:
+        while self._scenes and now - self._scenes[0].captured_at > self.max_age_seconds:
+            self._scenes.popleft()
+
+
+class VisionResponder:
+    """Produce exact answers from current YOLO results, never from Llama text."""
+
+    def __init__(self, memory: SceneMemory) -> None:
+        self.memory = memory
+
+    def summary(self) -> str:
+        return self.memory.current().spoken_summary()
+
+    def count(self, object_name: str) -> str:
+        scene = self.memory.current()
+        count = scene.counts.get(object_name, 0)
+        if count == 0:
+            return f"I cannot see any {Scene._object_phrase(object_name, 2).split(' ', 1)[1]} right now."
+        return f"I can see {Scene._object_phrase(object_name, count)} right now."
+
+
+class AmySpeaker:
+    """A non-blocking local Piper TTS worker using the installed Amy voice."""
+
+    def __init__(self) -> None:
+        cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        self.model_path = cache_root / "text-to-speech" / "piper" / "en_US-amy-medium.onnx"
+        self.config_path = self.model_path.with_suffix(".onnx.json")
+        self.audio_device = os.environ.get("ROBOT_AUDIO_DEVICE") or self._detect_usb_speaker()
+        # A short response may have two sentences; preserve them while Amy is
+        # already speaking the first sentence.
         self.jobs: queue.Queue[str | None] = queue.Queue(maxsize=4)
-        self.thread = threading.Thread(target=self._loop, name="speaker", daemon=True)
+        self.speaking = threading.Event()
+        self._speech_lock = threading.Lock()
+        self._speech_started = 0.0
+        self._mute_until = 0.0
+        self.thread = threading.Thread(target=self._run, name="amy-tts", daemon=True)
         self.thread.start()
 
-    def say(self, text: str) -> None:
-        text = " ".join(text.split())[:500]
-        print(f"[robot] {text}")
-        if self.enabled:
-            # Mute recognition before queueing speech, preventing a queued TTS
-            # line from being transcribed as a new robot command.
-            self.speaking.set()
-            put_latest(self.jobs, text)
-
     @staticmethod
-    def _detect_usb_audio_device() -> str | None:
-        """Prefer the connected USB speaker over the Voice HAT microphone card."""
+    def _detect_usb_speaker() -> str | None:
+        """Choose USB audio by its stable ALSA card name, never its card number."""
+        cards_file = Path("/proc/asound/cards")
         try:
-            result = subprocess.run(["aplay", "-L"], capture_output=True, text=True, check=False)
-            for line in result.stdout.splitlines():
-                if line.startswith("plughw:CARD=") and ("UAC" in line.upper() or "USB" in line.upper()):
-                    device = line.strip()
-                    print(f"[tts] auto-selected USB output: {device}")
-                    return device
+            cards = cards_file.read_text()
         except OSError:
-            pass
+            return None
+        # The card number may change after a reboot; this name is stable.
+        if "UACDemoV10" in cards:
+            device = "plughw:CARD=UACDemoV10,DEV=0"
+            print(f"[tts] auto-selected USB speaker: {device}")
+            return device
         return None
 
-    def _loop(self) -> None:
-        """Keep Piper loaded for natural speech; eSpeak is an emergency fallback."""
-        voice = self._load_piper_voice()
-        engine = shutil.which("espeak-ng") or shutil.which("espeak")
-        while True:
-            text = self.jobs.get()
-            if text is None:
-                return
+    def say(self, text: str) -> None:
+        """Keep only the newest reply, so TTS never creates a stale backlog."""
+        try:
+            self.jobs.put_nowait(text)
+        except queue.Full:
             try:
-                if voice and self._speak_with_piper(voice, text):
-                    continue
-                if engine:
-                    subprocess.run([engine, "-s", "175", "-v", "en-us", text], check=False,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            finally:
-                # Do not open the mic between queued replies. Once the queue is
-                # empty, SpeechRecognition needs a silence tail before listening.
-                if self.jobs.empty():
-                    time.sleep(1.2)
-                    self.speaking.clear()
+                self.jobs.get_nowait()
+            except queue.Empty:
+                pass
+            self.jobs.put_nowait(text)
 
-    @staticmethod
-    def _load_piper_voice() -> Any | None:
-        # Amy is complete and verified in the current local Piper cache.
-        voice_name = os.environ.get("ROBOT_PIPER_VOICE", "en_US-amy-medium")
-        cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "text-to-speech" / "piper"
-        model_path = cache_root / f"{voice_name}.onnx"
-        config_path = cache_root / f"{voice_name}.onnx.json"
-        if not model_path.exists() or not config_path.exists():
-            print(f"[tts] Piper voice not found: {voice_name}; using eSpeak fallback")
-            return None
+    def close(self) -> None:
+        self.say_stop()
+        self.thread.join(timeout=1)
+
+    def say_stop(self) -> None:
+        try:
+            self.jobs.put_nowait(None)
+        except queue.Full:
+            try:
+                self.jobs.get_nowait()
+            except queue.Empty:
+                pass
+            self.jobs.put_nowait(None)
+
+    def should_ignore_microphone_audio(self, audio: sr.AudioData) -> bool:
+        """Reject phrases recorded during (or just after) this robot's speech."""
+        duration = len(audio.frame_data) / (audio.sample_rate * audio.sample_width)
+        # SpeechRecognition calls us after the phrase has been recorded; allow
+        # for its silence tail when estimating the beginning of that phrase.
+        phrase_started = time.monotonic() - duration - 0.8
+        with self._speech_lock:
+            return self.speaking.is_set() or phrase_started <= self._mute_until
+
+    def _run(self) -> None:
+        if not self.model_path.exists() or not self.config_path.exists():
+            print(f"[tts] Amy voice files not found at {self.model_path}")
+            return
         try:
             from piper.voice import PiperVoice
-            print(f"[tts] using Piper voice: {voice_name}")
-            return PiperVoice.load(model_path, config_path=config_path)
+            voice = PiperVoice.load(self.model_path, config_path=self.config_path)
+            print("[tts] Amy voice ready")
         except Exception as exc:
-            print(f"[tts] Piper failed to load: {exc}; using eSpeak fallback")
-            return None
+            print(f"[tts] Could not load Amy voice: {exc}")
+            return
+        while (text := self.jobs.get()) is not None:
+            self.speaking.set()
+            with self._speech_lock:
+                self._speech_started = time.monotonic()
+            try:
+                self._speak(voice, text)
+            finally:
+                # Keep the mic muted until a complete phrase cannot contain
+                # Amy's playback. This prevents TTS-to-STT feedback loops.
+                with self._speech_lock:
+                    self._mute_until = time.monotonic() + 1.8
+                time.sleep(1.8)
+                self.speaking.clear()
 
-    def _speak_with_piper(self, voice: Any, text: str) -> bool:
-        wav_name: str | None = None
+    def _speak(self, voice, text: str) -> None:
+        wav_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temporary:
-                wav_name = temporary.name
-            with wave.open(wav_name, "wb") as wav_file:
+                wav_path = Path(temporary.name)
+            with wave.open(str(wav_path), "wb") as wav_file:
                 wrote_header = False
                 for chunk in voice.synthesize(text):
                     if not wrote_header:
@@ -430,62 +259,35 @@ class Speaker:
                         wrote_header = True
                     wav_file.writeframes(chunk.audio_int16_bytes)
             if not wrote_header:
-                return False
-            for player_name in ("aplay", "paplay", "ffplay"):
-                player = shutil.which(player_name)
-                if not player:
-                    continue
-                if player_name == "aplay":
-                    command = [player, "-q"]
-                    if self.audio_device:
-                        command.extend(["-D", self.audio_device])
-                    command.append(wav_name)
-                elif player_name == "ffplay":
-                    command = [player, "-nodisp", "-autoexit", "-loglevel", "quiet", wav_name]
-                else:
-                    command = [player, wav_name]
-                if subprocess.run(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                    return True
-            device_note = f" device '{self.audio_device}'" if self.audio_device else " the default audio device"
-            print(f"[tts] Piper created speech but could not play it through{device_note}")
-            return False
+                return
+            player = shutil.which("aplay")
+            if not player:
+                print("[tts] aplay is not installed")
+                return
+            command = [player, "-q"]
+            if self.audio_device:
+                command.extend(["-D", self.audio_device])
+            result = subprocess.run(command + [str(wav_path)], check=False, capture_output=True, text=True)
+            if result.returncode:
+                detail = result.stderr.strip() or "unknown ALSA playback error"
+                print(f"[tts] Amy audio playback failed: {detail}")
         except Exception as exc:
-            print(f"[tts] Piper synthesis failed: {exc}")
-            return False
+            print(f"[tts] Amy speech failed: {exc}")
         finally:
-            if wav_name:
-                Path(wav_name).unlink(missing_ok=True)
-
-    def close(self) -> None:
-        put_latest(self.jobs, None)
+            if wav_path:
+                wav_path.unlink(missing_ok=True)
 
 
-class LlamaRouter:
-    """Small, bounded Llama call. It is not allowed to directly control motors."""
+class OllamaClient:
+    """Small local client for classification and ordinary conversation."""
 
-    def __init__(self, model_path: Path | None, ollama_model: str | None) -> None:
-        self.llm: Any = None
-        self.ollama_model = ollama_model
-        self._ollama_process: subprocess.Popen[bytes] | None = None
+    def __init__(self, model: str = "llama3.2:1b") -> None:
+        self.model = model
+        self._server_process: subprocess.Popen | None = None
         self._server_lock = threading.Lock()
-        if not model_path:
-            if ollama_model:
-                print(f"[llama] using local Ollama model: {ollama_model}")
-            return
-        self.ollama_model = None  # An explicit GGUF takes precedence.
-        if not model_path.exists():
-            print(f"[llama] model not found: {model_path}; using local fallback routing")
-            return
-        try:
-            from llama_cpp import Llama
-            self.llm = Llama(model_path=str(model_path), n_ctx=768, n_threads=3, n_batch=128, verbose=False)
-            print("[llama] loaded GGUF")
-        except ImportError:
-            print("[llama] install llama-cpp-python to use a GGUF file directly")
 
     @staticmethod
-    def _ollama_ready() -> bool:
-        """Return whether the local Ollama HTTP server accepts requests."""
+    def _ready() -> bool:
         try:
             with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1):
                 return True
@@ -493,501 +295,362 @@ class LlamaRouter:
             return False
 
     def ensure_server(self) -> None:
-        """Start Ollama only when no existing local server is available."""
+        """Use an existing Ollama service, or start one only when it is absent."""
         with self._server_lock:
-            if not self.ollama_model or self.llm is not None or self._ollama_ready():
+            if self._ready():
                 return
-            if self._ollama_process and self._ollama_process.poll() is None:
+            if self._server_process and self._server_process.poll() is None:
                 return
             executable = shutil.which("ollama")
             if not executable:
-                print("[llama] Ollama executable not found; chat will be unavailable")
-                return
+                raise RuntimeError("the `ollama` executable was not found")
             try:
-                self._ollama_process = subprocess.Popen([executable, "serve"], stdout=subprocess.DEVNULL)
+                self._server_process = subprocess.Popen([executable, "serve"], stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL)
             except OSError as exc:
-                print(f"[llama] could not start Ollama: {exc}")
-                return
-            deadline = time.monotonic() + 10
+                raise RuntimeError(f"could not start Ollama: {exc}") from exc
+            deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
-                if self._ollama_ready():
-                    print("[llama] started Ollama server")
+                if self._ready():
+                    print("[ollama] local server ready")
                     return
-                if self._ollama_process.poll() is not None:
+                if self._server_process.poll() is not None:
                     break
-                time.sleep(.2)
-            print("[llama] Ollama server did not become ready; chat will retry on demand")
+                time.sleep(0.2)
+            raise RuntimeError("Ollama server did not become ready")
 
-    def close(self) -> None:
-        """Do not disturb an existing Ollama service; stop only our child process."""
-        if self._ollama_process and self._ollama_process.poll() is None:
-            self._ollama_process.terminate()
-            try:
-                self._ollama_process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self._ollama_process.kill()
-
-    def _complete(self, messages: list[dict[str, str]], temperature: float, max_tokens: int) -> str:
-        if self.llm is not None:
-            answer = self.llm.create_chat_completion(messages=messages, temperature=temperature, max_tokens=max_tokens)
-            return answer["choices"][0]["message"]["content"].strip()
-        if not self.ollama_model:
-            raise RuntimeError("No Llama model is configured")
+    def complete(self, messages: list[dict[str, str]], max_tokens: int = 80) -> str:
         self.ensure_server()
-        body = json.dumps({"model": self.ollama_model, "messages": messages, "stream": False,
-                           "options": {"temperature": temperature, "num_ctx": 768, "num_predict": max_tokens}}).encode("utf-8")
+        body = json.dumps({"model": self.model, "stream": False, "messages": messages,
+                           "options": {"temperature": 0, "num_predict": max_tokens, "num_ctx": 768}}).encode()
         request = urllib.request.Request("http://127.0.0.1:11434/api/chat", body,
                                          {"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=45) as response:
+            with urllib.request.urlopen(request, timeout=35) as response:
                 return json.loads(response.read())["message"]["content"].strip()
         except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
-            raise RuntimeError("Ollama is unavailable; start it with `ollama serve`") from exc
+            raise RuntimeError("Ollama is unavailable. Start it with `ollama serve`.") from exc
 
-    def route(self, text: str) -> dict[str, str]:
-        fallback = heuristic_route(text)
-        if self.llm is None and not self.ollama_model:
-            return fallback
-        prompt = ("Classify the robot user's request. Return ONLY valid JSON with keys intent and reply. "
-                  "intent must be one of chat, vision, detail. Detail means colour, text, identity, count, "
-                  "or a detailed description of the current camera image. Do not give driving instructions. "
-                  f"User: {text}")
-        try:
-            result = json.loads(self._complete([{"role": "user", "content": prompt}], .1, 80))
-            if result.get("intent") in {"chat", "vision", "detail"}:
-                return {"intent": result["intent"], "reply": str(result.get("reply", ""))}
-        except Exception as exc:
-            print(f"[llama] routing failed: {exc}")
-        return fallback
-
-    def chat(self, text: str, history: deque[dict[str, str]]) -> str:
-        messages = [{"role": "system", "content": "You are a concise helpful robot assistant. Keep replies under two sentences."}, *history, {"role": "user", "content": text}]
-        try:
-            return self._complete(messages, .4, 100)
-        except Exception as exc:
-            return f"I could not run Llama: {exc}"
-
-    def chat_stream(self, text: str, history: deque[dict[str, str]]) -> Any:
-        """Yield Ollama tokens as they arrive; GGUF remains a single response."""
-        messages = [{"role": "system", "content": "You are a concise helpful robot assistant. Keep replies under two sentences."}, *history, {"role": "user", "content": text}]
-        if self.llm is not None:
-            yield self.chat(text, history)
-            return
-        if not self.ollama_model:
-            yield "I could not run Llama: No Llama model is configured"
-            return
+    def stream(self, messages: list[dict[str, str]], max_tokens: int = 80):
+        """Yield tokens as Ollama produces them, rather than waiting for its full reply."""
         self.ensure_server()
-        body = json.dumps({"model": self.ollama_model, "messages": messages, "stream": True,
-                           "options": {"temperature": .4, "num_ctx": 768, "num_predict": 100}}).encode("utf-8")
+        body = json.dumps({"model": self.model, "stream": True, "messages": messages,
+                           "options": {"temperature": 0, "num_predict": max_tokens, "num_ctx": 768}}).encode()
         request = urllib.request.Request("http://127.0.0.1:11434/api/chat", body,
                                          {"Content-Type": "application/json"}, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=45) as response:
                 for line in response:
                     event = json.loads(line)
-                    chunk = event.get("message", {}).get("content", "")
-                    if chunk:
-                        yield str(chunk)
+                    token = event.get("message", {}).get("content", "")
+                    if token:
+                        yield str(token)
         except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
-            yield f"I could not run Llama: {exc}"
+            raise RuntimeError("Ollama streaming failed. Check `ollama serve`.") from exc
 
 
-def parse_motion(text: str) -> tuple[str, float | None, int | None] | None:
-    lowered = text.lower().replace("-", " ").strip()
-    # Do not treat a descriptive phrase such as "what is on the right?" as a
-    # motor order. Directions require an imperative motion phrase or start the
-    # utterance by themselves; STOP uses the same explicit rule.
-    if re.match(r"^(?:(?:please|robot|car)\s+)*(?:stop|halt|freeze|brake)\b", lowered) or re.search(r"\b(?:stop|halt|freeze|brake)\s+(?:the\s+)?(?:robot|car|motors?|moving)\b", lowered):
-        return "stop", None, None
-    direction = re.search(r"\b(?:move|go|drive|turn|rotate|travel|roll)\s+(?:to\s+)?(forward|back(?:ward)?|reverse|left|right)\b", lowered)
-    leading_direction = re.match(r"^(?:please\s+)?(forward|back(?:ward)?|reverse|left|right)\b", lowered)
-    raw_command = (direction or leading_direction)
-    if not raw_command:
+class IntentRouter:
+    """Classify flexible speech while accepting movement only from local rules."""
+
+    def __init__(self, ollama: OllamaClient, object_names: set[str]) -> None:
+        self.ollama = ollama
+        self.object_names = object_names
+
+    def route(self, text: str) -> dict[str, str]:
+        normalized = text.lower().strip()
+        motion = self._explicit_motion(normalized)
+        if motion:
+            return {"intent": "motion", "object": motion}
+        direct = self._direct_intent(normalized)
+        if direct:
+            return direct
+        # Ordinary conversation does not need an intent-classification pass.
+        # This prevents prompts such as "where are you?" from failing before
+        # they reach the chat handler.
+        if not any(word in normalized for word in ("see", "look", "camera", "front", "around", "many", "count")):
+            return {"intent": "chat", "object": "any"}
+        try:
+            answer = self.ollama.complete([{"role": "user", "content": self._router_prompt(normalized)}], 48)
+            parsed = json.loads(answer)
+            intent = parsed.get("intent")
+            object_name = str(parsed.get("object", "any")).lower()
+            if intent == "vision_count" and object_name in self.object_names:
+                return {"intent": intent, "object": object_name}
+            if intent in {"vision_summary", "time", "date", "chat"}:
+                return {"intent": intent, "object": "any"}
+        except (RuntimeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            print(f"[router] Llama classification unavailable: {exc}")
+        # A safe fallback for unfamiliar vision wording; unknown requests become chat.
+        if any(word in normalized for word in ("see", "look", "camera", "front", "around")):
+            return {"intent": "vision_summary", "object": "any"}
+        return {"intent": "chat", "object": "any"}
+
+    def _direct_intent(self, text: str) -> dict[str, str] | None:
+        if re.search(r"\b(?:time|clock)\b", text):
+            return {"intent": "time", "object": "any"}
+        if re.search(r"\b(?:date|day|today)\b", text):
+            return {"intent": "date", "object": "any"}
+        if re.search(r"\b(?:what|can|do).{0,30}\b(?:see|look|front|camera|around)\b", text):
+            return {"intent": "vision_summary", "object": "any"}
+        count_match = re.search(r"\b(?:how many|count)\s+(.+?)(?:\s+(?:do you|can you|are|right now|in front).*)?$", text)
+        if count_match:
+            requested = count_match.group(1).strip().rstrip("?.,!")
+            singular = Scene._inflector.singular_noun(requested) or requested
+            if singular in self.object_names:
+                return {"intent": "vision_count", "object": singular}
         return None
-    command = raw_command.group(1)
-    if command in {"back", "backward", "reverse"}:
-        command = "backward"
-    duration_match = re.search(r"\b(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:s|sec(?:ond)?s?)\b", lowered)
-    speed_match = re.search(r"\b(?:speed|at)\s+(\d+)\b", lowered)
-    return command, float(duration_match.group(1)) if duration_match else None, int(speed_match.group(1)) if speed_match else None
+
+    @staticmethod
+    def _explicit_motion(text: str) -> str | None:
+        if re.search(r"^(?:please\s+)?(?:robot\s+)?(?:stop|halt|brake)\b", text):
+            return "stop"
+        match = re.search(
+            r"\b(?:move|go|drive|turn|rotate)\s+(?:the\s+robot\s+)?(?:to\s+)?"
+            r"(forward|forwards|back|backward|backwards|reverse|left|right)\b",
+            text,
+        )
+        if not match:
+            match = re.match(r"^(?:please\s+)?(forward|forwards|back|backward|backwards|reverse|left|right)\b", text)
+        if not match:
+            return None
+        direction = match.group(1)
+        if direction in {"back", "backward", "backwards", "reverse"}:
+            return "backward"
+        return "forward" if direction in {"forward", "forwards"} else direction
+
+    def _router_prompt(self, text: str) -> str:
+        classes = ", ".join(sorted(self.object_names))
+        return (
+            "Classify this robot request. Return ONLY JSON: "
+            '{"intent":"vision_summary|vision_count|time|date|chat","object":"COCO object or any"}. '
+            "Use vision_count only when the user asks for the number of a specific object. "
+            "Never return motion. Available object names: " + classes + ". User: " + text
+        )
 
 
-def heuristic_route(text: str) -> dict[str, str]:
-    lowered = text.lower()
-    vision = ("see", "seeing", "look", "camera", "image", "in front", "around me", "what is", "what's")
-    detail = ("color", "colour", "describe", "read", "text", "wearing", "detail", "how many")
-    if any(word in lowered for word in vision) or any(word in lowered for word in detail):
-        return {"intent": "detail" if any(word in lowered for word in detail) else "vision", "reply": ""}
-    return {"intent": "chat", "reply": ""}
+class MotionController:
+    """The sole Arduino gateway. Only IntentRouter's local parser can reach it."""
 
-
-class RobotAssistant:
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-        self.camera = Camera(settings.camera_size, settings.yolo_size, not settings.headless)
-        self.yolo = YoloDetector(settings.yolo_model, settings.yolo_size, settings.confidence, settings.yolo_interval)
-        self.speaking = threading.Event()
-        self.latest_heard = LatestValue()
-        self.latest_reply = LatestValue()
-        self._ollama_status = "checking"
-        self._ollama_status_check = 0.0
-        self.speaker = Speaker(not settings.no_audio, settings.audio_device, self.speaking)
-        self.router = LlamaRouter(settings.llama_model, settings.ollama_model)
-        self.arduino = ArduinoAPI()
-        # Capturing audio and sending it to the online recognizer are separate:
-        # a slow network request must never prevent the next utterance from
-        # being captured.
-        self.audio_jobs: queue.Queue[sr.AudioData | None] = queue.Queue(maxsize=1)
-        self.voice_jobs: queue.Queue[str | None] = queue.Queue(maxsize=2)
-        self.detail_jobs: queue.Queue[tuple[str, np.ndarray] | None] = queue.Queue(maxsize=1)
-        self.history: deque[dict[str, str]] = deque(maxlen=6)
-        self._running = threading.Event()
-        self._motion_lock = threading.Lock()
-        self._motion_generation = 0
-        self._moondream: Any = None
-        self._listener: Callable[[bool], None] | None = None
-        self._recognizer: sr.Recognizer | None = None
-        self.workers = [
-            threading.Thread(target=self._recognition_loop, name="recognition", daemon=True),
-            threading.Thread(target=self._voice_loop, name="agent", daemon=True),
-            threading.Thread(target=self._detail_loop, name="moondream", daemon=True),
-        ]
+    def __init__(self) -> None:
+        configured_port = os.environ.get("ROBOT_ARDUINO_PORT")
+        if configured_port:
+            ports = (configured_port,)
+        else:
+            # Preserve the API defaults and also support an Arduino that is
+            # assigned ACM1/USB1 after another USB device is connected.
+            discovered = tuple(str(path) for pattern in ("ttyACM*", "ttyUSB*") for path in Path("/dev").glob(pattern))
+            ports = tuple(dict.fromkeys(("/dev/ttyACM0", "/dev/ttyUSB0", *discovered)))
+        self.arduino = ArduinoAPI(ports=ports)
 
     def start(self) -> None:
-        # Server start must not delay the live camera preview. It is ready in
-        # the background before the first general Llama conversation.
-        threading.Thread(target=self.router.ensure_server, name="ollama-start", daemon=True).start()
-        self.camera.start()
-        self.yolo.start(self.camera)
+        """Match command.py: start heartbeat, then attempt the first handshake."""
+        print(f"[arduino] Connecting; ports: {', '.join(self.arduino.ports)}", flush=True)
         self.arduino.start_heartbeat()
         try:
             self.arduino.connect()
+            print("[arduino] ONLINE: READY/HB handshake complete", flush=True)
         except ArduinoAPIError as exc:
-            print(f"[arduino] {exc}; reconnecting in background")
-        self._running.set()
-        for worker in self.workers:
-            worker.start()
-        if not self.settings.no_audio:
-            self._start_microphone()
-        self._say("Robot assistant ready.")
+            self.arduino.last_error = str(exc)
+            print(f"[arduino] OFFLINE: {exc}", flush=True)
+            print("[arduino] Heartbeat will keep retrying in the background.", flush=True)
 
-    def _start_microphone(self) -> None:
-        recognizer = sr.Recognizer()
-        # recognize_google uses this value for its HTTP request.  Without it a
-        # dropped Wi-Fi connection can leave the background listener waiting
-        # forever after it has captured a phrase.
-        recognizer.operation_timeout = 10
-        recognizer.energy_threshold = 850
-        recognizer.dynamic_energy_threshold = True
-        recognizer.pause_threshold = .8
-        self._recognizer = recognizer
-        device_index = self.settings.microphone_device
-        if device_index is None:
-            device_index = voice_hat_microphone_index()
-        with silence_native_stderr():
-            mic = sr.Microphone(device_index=device_index)
-        with mic as source:
-            recognizer.adjust_for_ambient_noise(source, duration=1.5)
+    def status(self) -> str:
+        return "ONLINE" if self.arduino.connected else "OFFLINE"
 
-        def callback(_: sr.Recognizer, audio: sr.AudioData) -> None:
-            if self.speaking.is_set():
-                return
-            put_latest(self.audio_jobs, audio)
+    def status_detail(self) -> str:
+        return self.arduino.last_error or "Connected"
 
-        # SpeechRecognition opens the microphone inside its background thread.
-        # Keep the ALSA/JACK fallback probe quiet there, but leave all Python
-        # errors and our explicit status messages visible.
-        listening = threading.Event()
-        listening.set()
-
-        def listen_loop() -> None:
-            try:
-                with silence_native_stderr():
-                    with mic as source:
-                        while listening.is_set():
-                            try:
-                                audio = recognizer.listen(source, timeout=1, phrase_time_limit=8)
-                            except sr.WaitTimeoutError:
-                                continue
-                            if listening.is_set():
-                                callback(recognizer, audio)
-            except Exception as exc:
-                print(f"[speech] microphone listener stopped: {exc}")
-
-        listener_thread = threading.Thread(target=listen_loop, name="microphone", daemon=True)
-        listener_thread.start()
-
-        def stop_listener(wait_for_stop: bool = True) -> None:
-            listening.clear()
-            if wait_for_stop and listener_thread is not threading.current_thread():
-                listener_thread.join(timeout=2)
-
-        self._listener = stop_listener
-
-    def _recognition_loop(self) -> None:
-        while True:
-            audio = self.audio_jobs.get()
-            if audio is None:
-                return
-            if self.speaking.is_set() or self._recognizer is None:
-                continue
-            try:
-                text = self._recognizer.recognize_google(audio).lower()
-                print(f"[heard] {text}")
-                self.latest_heard.put(text)
-                put_latest(self.voice_jobs, text)
-            except sr.UnknownValueError:
-                pass
-            except sr.RequestError as exc:
-                print(f"[speech] {exc}")
-
-    def _voice_loop(self) -> None:
-        while True:
-            text = self.voice_jobs.get()
-            if text is None:
-                return
-            if self.speaking.is_set():
-                continue
-            self.handle_text(text)
-
-    def handle_text(self, text: str) -> None:
-        motion = parse_motion(text)
-        if motion:
-            self._drive(*motion)
-            return
-        # These camera phrases are deterministic, so do not make a slow Llama
-        # call before answering a time-sensitive vision request.
-        fast_route = heuristic_route(text)
-        if fast_route["intent"] in {"vision", "detail"}:
-            self._handle_vision(text, fast_route["intent"])
-            return
-        route = self.router.route(text)
-        if route["intent"] == "vision":
-            self._handle_vision(text, "vision")
-        elif route["intent"] == "detail":
-            self._handle_vision(text, "detail")
-        else:
-            reply = ""
-            speech_buffer = ""
-            for chunk in self.router.chat_stream(text, self.history):
-                reply += chunk
-                self.latest_reply.put(reply)
-                speech_buffer += chunk
-                speech_buffer = self._speak_ready_chunks(speech_buffer)
-            if speech_buffer.strip():
-                self._say(speech_buffer.strip())
-            self.history.append({"role": "user", "content": text})
-            self.history.append({"role": "assistant", "content": reply})
-
-    def _speak_ready_chunks(self, text: str) -> str:
-        """Start Piper early, using natural sentence/clause boundaries first."""
-        while True:
-            boundary = re.search(r"[.!?;:]\s+", text)
-            if boundary:
-                self._say(text[:boundary.end()].strip())
-                text = text[boundary.end():]
-                continue
-            # Ollama emits small token groups. Six words is short enough to
-            # feel live but avoids the unpleasant one-word-at-a-time TTS.
-            words = list(re.finditer(r"\S+", text))
-            if len(words) >= 6:
-                cut = words[5].end()
-                self._say(text[:cut].strip())
-                text = text[cut:].lstrip()
-                continue
-            return text
-
-    def _say(self, text: str) -> None:
-        """Publish every spoken response to the RDP status panel."""
-        self.latest_reply.put(text)
-        self.speaker.say(text)
-
-    def _handle_vision(self, text: str, intent: str) -> None:
-        if intent == "vision":
-            self._say(self.yolo.summary())
-        else:
-            frame = self.camera.frame_copy()
-            if frame is None:
-                self._say("The camera is not ready yet.")
-            else:
-                self._say("Okay, let me process the image.")
-                put_latest(self.detail_jobs, (text, frame))
-
-    def _drive(self, command: str, duration: float | None, speed: int | None) -> None:
-        with self._motion_lock:
-            self._motion_generation += 1
-            generation = self._motion_generation
-            try:
-                self.arduino.set_motion(command, speed)
-                if command == "stop":
-                    self._say("Stopping.")
-                    return
-                self._say(f"Moving {command}" + (f" for {duration:g} seconds." if duration else "."))
-                if duration:
-                    threading.Timer(duration, self._stop_if_current, args=(generation,)).start()
-            except (ArduinoAPIError, ValueError) as exc:
-                self._say(f"Motor command failed: {exc}")
-
-    def _stop_if_current(self, generation: int) -> None:
-        with self._motion_lock:
-            if generation == self._motion_generation:
-                self.arduino.set_motion("stop")
-                self._say("Stopped.")
-
-    def _detail_loop(self) -> None:
-        while True:
-            job = self.detail_jobs.get()
-            if job is None:
-                return
-            question, bgr = job
-            try:
-                if self._moondream is None:
-                    import moondream as md
-                    self._moondream = md.vl(model=str(self.settings.moondream_model))
-                image = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                answer = self._moondream.query(image, question)["answer"]
-                self._say(f"I see {answer}")
-            except Exception as exc:
-                self._say(f"I could not process the detailed image: {exc}")
-
-    @staticmethod
-    def _wrap_status(text: str, width: int, font_scale: float = .55) -> list[str]:
-        """Wrap status text by rendered width, not an arbitrary character count."""
-        words = (text or "—").split()
-        lines: list[str] = []
-        current = ""
-        for word in words:
-            candidate = f"{current} {word}".strip()
-            if current and cv2.getTextSize(candidate, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)[0][0] > width:
-                lines.append(current)
-                current = word
-            else:
-                current = candidate
-        if current:
-            lines.append(current)
-        return lines
-
-    def _dashboard_frame(self, frame: np.ndarray) -> np.ndarray:
-        """Append connection and conversation status for the RDP OpenCV view."""
-        now = time.monotonic()
-        if now - self._ollama_status_check > 2:
-            self._ollama_status_check = now
-            if self.router.llm is not None:
-                self._ollama_status = "DIRECT GGUF READY"
-            elif not self.router.ollama_model:
-                self._ollama_status = "DISABLED"
-            else:
-                self._ollama_status = "RUNNING" if self.router._ollama_ready() else "OFFLINE / STARTING"
-        panel_height = 210
-        panel = np.full((panel_height, frame.shape[1], 3), (28, 28, 28), dtype=np.uint8)
-        port = getattr(self.arduino.serial_port, "port", "")
-        arduino_status = f"Arduino: {'CONNECTED' if self.arduino.connected else 'RECONNECTING'}"
-        if port:
-            arduino_status += f"  ({port})"
-        ollama_status = f"Ollama: {self._ollama_status}"
-        cv2.putText(panel, arduino_status, (16, 30), cv2.FONT_HERSHEY_SIMPLEX, .6,
-                    (70, 220, 70) if self.arduino.connected else (50, 80, 255), 2)
-        cv2.putText(panel, ollama_status, (16, 58), cv2.FONT_HERSHEY_SIMPLEX, .6,
-                    (70, 220, 70) if self._ollama_status in {"RUNNING", "DIRECT GGUF READY"} else (50, 180, 255), 2)
-        y = 88
-        for label, value, colour in (
-            ("Heard", self.latest_heard.get(), (255, 220, 80)),
-            ("Output", self.latest_reply.get(), (230, 230, 230)),
-        ):
-            lines = self._wrap_status(f"{label}: {value or '—'}", panel.shape[1] - 32)
-            for line in lines[:3]:
-                cv2.putText(panel, line, (16, y), cv2.FONT_HERSHEY_SIMPLEX, .55, colour, 1, cv2.LINE_AA)
-                y += 21
-            if y > panel_height - 10:
-                break
-        return np.vstack((frame, panel))
-
-    def display_loop(self) -> None:
-        if self.settings.headless or self.camera.preview_started:
-            while self._running.is_set():
-                time.sleep(.25)
-            return
-        # DRM is not available on a desktop/X11 session and may be unavailable
-        # over some remote displays.  In that case the camera remains live and
-        # OpenCV is the intended preview fallback.
-        window_name = "Robot assistant (press q to quit)"
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            # Some Qt-backed OpenCV builds abort the entire process instead of
-            # raising cv2.error when no window server exists. Avoid calling the
-            # GUI API at all in a plain SSH/serial session.
-            print("[camera] no desktop display is available; continuing headless")
-            while self._running.is_set():
-                time.sleep(.25)
-            return
+    def execute(self, command: str) -> str:
         try:
-            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-            cv2.resizeWindow(window_name, self.settings.camera_size[0], self.settings.camera_size[1] + 210)
-        except cv2.error as exc:
-            print(f"[camera] OpenCV preview unavailable ({exc}); continuing headless")
-            while self._running.is_set():
-                time.sleep(.25)
-            return
-        print("[camera] using OpenCV preview; press q to quit")
-        while self._running.is_set():
-            frame = self.camera.frame_copy()
-            if frame is not None:
-                cv2.imshow(window_name, self._dashboard_frame(self.yolo.annotate(frame)))
-            # waitKey services the window event loop; without it an OpenCV
-            # window can appear frozen even though capture is still running.
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                self._running.clear()
-                break
-            time.sleep(.001)
-        cv2.destroyWindow(window_name)
+            # This is the same command path used by command.py. The heartbeat
+            # loop owns serial writes and carries the latest desired packet.
+            self.arduino.set_motion(command)
+            self.arduino.start_heartbeat()
+            if not self.arduino.connected:
+                return f"The {command} command is queued. I am waiting for the Arduino connection."
+            return "Stopping." if command == "stop" else f"Moving {command}. Say stop when you want me to stop."
+        except (ArduinoAPIError, ValueError) as exc:
+            return f"I could not send the {command} command: {exc}"
 
     def close(self) -> None:
-        self._running.clear()
-        if self._listener:
-            self._listener(False)
-        put_latest(self.audio_jobs, None)
-        put_latest(self.voice_jobs, None)
-        put_latest(self.detail_jobs, None)
-        try:
-            self.arduino.set_motion("stop")
-        except Exception:
-            pass
+        if self.arduino.connected:
+            try:
+                self.arduino.command_motion("stop")
+            except ArduinoAPIError:
+                pass
         self.arduino.close()
-        self.yolo.close()
-        self.camera.close()
-        self.speaker.close()
-        self.router.close()
 
 
-def arguments() -> Settings:
-    parser = argparse.ArgumentParser(description="Unified Pi 5 robot voice, drive and vision assistant")
-    parser.add_argument("--llama-model", type=Path, help="Optional direct GGUF path; overrides Ollama")
-    parser.add_argument("--ollama-model", default="llama3.2:1b", help="Local Ollama model (default: llama3.2:1b)")
-    parser.add_argument("--no-ollama", action="store_true", help="Disable Ollama")
-    parser.add_argument("--yolo-model", type=Path, default=PROJECT_ROOT / "yolo11n.onnx")
-    parser.add_argument("--moondream-model", type=Path, default=PROJECT_ROOT / "moondream-0_5b-int8.mf")
-    parser.add_argument("--headless", action="store_true", help="Do not open the OpenCV preview window")
-    parser.add_argument("--no-audio", action="store_true", help="Disable microphone and spoken output (useful for testing)")
-    parser.add_argument("--audio-device", help="ALSA output device, e.g. plughw:0,0; also accepts ROBOT_AUDIO_DEVICE")
-    parser.add_argument("--microphone-device", type=int, help="PyAudio input device index; defaults to auto-detected Google Voice HAT")
-    parser.add_argument("--yolo-interval", type=float, default=.35, help="Seconds between YOLO inference attempts")
+class VoiceCommandService:
+    """Google STT listener plus a worker so STT, Llama, and Arduino never block the camera."""
+
+    def __init__(self, router: IntentRouter, vision: VisionResponder, speaker: AmySpeaker, motion: MotionController) -> None:
+        self.router, self.vision, self.speaker, self.motion = router, vision, speaker, motion
+        self.recognizer = sr.Recognizer()
+        self.recognizer.energy_threshold = 850
+        self.recognizer.dynamic_energy_threshold = True
+        self.recognizer.dynamic_energy_adjustment_damping = 0.15
+        self.recognizer.dynamic_energy_ratio = 1.5
+        self.recognizer.pause_threshold = 0.8
+        self.jobs: queue.Queue[str | None] = queue.Queue(maxsize=2)
+        self.worker = threading.Thread(target=self._run, name="voice-commands", daemon=True)
+        self.stop_listening = None
+
+    def start(self) -> None:
+        print("[voice] Initializing microphone and calibrating ambient noise...")
+        mic = sr.Microphone()
+        with mic as source:
+            self.recognizer.adjust_for_ambient_noise(source, duration=2.0)
+        self.worker.start()
+        self.stop_listening = self.recognizer.listen_in_background(mic, self._audio_callback)
+        print("[voice] Ready. Ask about vision, time/date, chat, or say 'move forward' / 'stop'.")
+
+    def close(self) -> None:
+        if self.stop_listening:
+            self.stop_listening(wait_for_stop=False)
+        try:
+            self.jobs.put_nowait(None)
+        except queue.Full:
+            try:
+                self.jobs.get_nowait()
+            except queue.Empty:
+                pass
+            self.jobs.put_nowait(None)
+        self.worker.join(timeout=1)
+
+    def _audio_callback(self, recognizer: sr.Recognizer, audio: sr.AudioData) -> None:
+        if self.speaker.should_ignore_microphone_audio(audio):
+            print("[voice] Ignored audio captured during robot speech.")
+            return
+        try:
+            text = recognizer.recognize_google(audio).lower()
+            print(f"\n[voice] Heard: {text}")
+            try:
+                self.jobs.put_nowait(text)
+            except queue.Full:
+                print("[voice] Busy handling the previous request.")
+        except sr.UnknownValueError:
+            pass
+        except sr.RequestError as exc:
+            print(f"[voice] Speech recognition unavailable: {exc}")
+
+    def _run(self) -> None:
+        while (text := self.jobs.get()) is not None:
+            route = self.router.route(text)
+            print(f"[router] {route}")
+            intent = route["intent"]
+            if intent == "motion":
+                reply = self.motion.execute(route["object"])
+            elif intent == "vision_count":
+                reply = self.vision.count(route["object"])
+            elif intent == "vision_summary":
+                reply = self.vision.summary()
+            elif intent == "time":
+                reply = datetime.datetime.now().strftime("It is %-I:%M %p.")
+            elif intent == "date":
+                reply = datetime.datetime.now().strftime("Today is %A, %B %-d, %Y.")
+            else:
+                reply = ""
+                streamed_chat = True
+                try:
+                    messages = [
+                        {"role": "system", "content": ROBOT_IDENTITY + "You are a concise helpful robot assistant with vision and motion capabilities. Reply in raw text, without any formatting or markdown. If asked about your capabilities, mention being able to move in different directions and see objects and identify them."},
+                        {"role": "user", "content": text},
+                    ]
+                    # Start Amy on each complete sentence while Ollama is still
+                    # generating the rest of the response.
+                    for sentence in self._sentences(self.router.ollama.stream(messages, 80)):
+                        reply = f"{reply} {sentence}".strip()
+                        print(f"[robot] {sentence}")
+                        self.speaker.say(sentence)
+                except RuntimeError as exc:
+                    reply = f"I cannot reach my brain right now: {exc}"
+                    streamed_chat = False
+                if not reply:
+                    reply = "My brain does not work, I am scared!."
+                    streamed_chat = False
+            if intent != "chat" or not streamed_chat:
+                print(f"[robot] {reply}")
+                self.speaker.say(reply)
+
+    @staticmethod
+    def _sentences(tokens):
+        """Turn streamed tokens into speakable sentences without waiting for EOF."""
+        buffer = ""
+        for token in tokens:
+            buffer += token
+            while True:
+                match = re.search(r"^\s*(.+?[.!?])(?=\s|$)", buffer, flags=re.DOTALL)
+                if not match:
+                    break
+                sentence = match.group(1).strip()
+                buffer = buffer[match.end():]
+                if sentence:
+                    yield sentence
+            # Avoid waiting forever if a model omits punctuation.
+            if len(buffer) > 160:
+                sentence, buffer = buffer.strip(), ""
+                if sentence:
+                    yield sentence
+        if buffer.strip():
+            yield buffer.strip()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Voice-controlled YOLO robot assistant")
+    parser.add_argument("--no-voice", action="store_true", help="Run camera preview without microphone/STT")
     args = parser.parse_args()
-    ollama_model = None if args.no_ollama or args.llama_model else args.ollama_model
-    return Settings(args.yolo_model, args.moondream_model, args.llama_model, ollama_model,
-                    yolo_interval=max(.1, args.yolo_interval), headless=args.headless, no_audio=args.no_audio,
-                    audio_device=args.audio_device, microphone_device=args.microphone_device)
+    model = YOLO("yolov8n.pt")
+    picam2 = Picamera2()
+    picam2.preview_configuration.main.size = (640, 640)
+    picam2.preview_configuration.main.format = "RGB888"
+    picam2.preview_configuration.align()
+    picam2.configure("preview")
+    picam2.set_controls({"AfMode": controls.AfModeEnum.Continuous, "AfSpeed": controls.AfSpeedEnum.Fast})
 
-
-def main() -> int:
-    robot = RobotAssistant(arguments())
+    memory = SceneMemory()
+    speaker = AmySpeaker()
+    vision = VisionResponder(memory)
+    object_names = set(model.names.values())
+    router = IntentRouter(OllamaClient(), object_names)
+    motion = MotionController()
+    voice = VoiceCommandService(router, vision, speaker, motion)
+    motion.start()
+    picam2.start()
+    if not args.no_voice:
+        voice.start()
+    print("Camera started. Press v for vision, d for YOLO evidence, q to exit.")
     try:
-        robot.start()
-        robot.display_loop()
-    except KeyboardInterrupt:
-        pass
+        while True:
+            frame = picam2.capture_array()
+            result = model(frame, imgsz=320, verbose=False)[0]
+            memory.update(scene_from_result(result))
+            preview = result.plot()
+            connected = motion.arduino.connected
+            cv2.putText(preview, f"Arduino: {motion.status()}", (12, 30), cv2.FONT_HERSHEY_SIMPLEX, .7,
+                        (40, 220, 40) if connected else (40, 40, 255), 2)
+            if not connected:
+                detail = motion.status_detail()[:72]
+                cv2.putText(preview, detail, (12, 56), cv2.FONT_HERSHEY_SIMPLEX, .45, (40, 40, 255), 1)
+            cv2.imshow("YOLO Live Preview", preview)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("v"):
+                reply = vision.summary()
+                print(f"[vision] {reply}")
+                speaker.say(reply)
+            elif key == ord("d"):
+                print(f"[vision evidence] {memory.current().summary()}")
+            elif key == ord("q"):
+                break
     finally:
-        robot.close()
-    return 0
+        voice.close()
+        motion.close()
+        speaker.close()
+        cv2.destroyAllWindows()
+        picam2.stop()
+        print("Camera stopped successfully.")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
